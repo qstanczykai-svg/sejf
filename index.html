@@ -144,6 +144,7 @@ async function deriveAesKey(master, kdf, usages) {
   const API = "https://www.googleapis.com/drive/v3/", UP = "https://www.googleapis.com/upload/drive/v3/";
   let token = null, tokenExp = 0, tc = null, pending = null;
   const LS = (k, v) => { try { return v === undefined ? localStorage.getItem(k) : (v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v)); } catch (e) { return null; } };
+  try { const o = JSON.parse(LS("sejf_tok") || "null"); if (o && o.t && o.exp > Date.now()) { token = o.t; tokenExp = o.exp; } } catch (e) { /* brak */ }   // odswiezenie strony w ciagu godziny bez ponownego logowania
 
   function initClient() {
     if (tc) return;
@@ -151,7 +152,7 @@ async function deriveAesKey(master, kdf, usages) {
       client_id: CLIENT_ID, scope: SCOPE,
       callback: (r) => { const p = pending; pending = null; if (!p) return;
         if (r.error || !r.access_token) return p.rej(new Error(r.error_description || r.error || "Logowanie nieudane."));
-        token = r.access_token; tokenExp = Date.now() + (Number(r.expires_in) || 3600) * 1000 - 60000; p.res(token); },
+        token = r.access_token; tokenExp = Date.now() + (Number(r.expires_in) || 3600) * 1000 - 60000; LS("sejf_tok", JSON.stringify({ t: token, exp: tokenExp })); p.res(token); },
       error_callback: (e) => { const p = pending; pending = null; if (p) p.rej(new Error(e && e.type === "popup_closed" ? "Okno logowania zamknięto." : "Nie udało się otworzyć okna logowania (" + ((e && e.type) || "?") + ")." )); },
     });
   }
@@ -172,7 +173,7 @@ async function deriveAesKey(master, kdf, usages) {
     for (let attempt = 0; attempt < 2; attempt++) {
       const t = await ensureToken();
       const r = await fetch(url, Object.assign({}, opt, { headers: Object.assign({ Authorization: "Bearer " + t }, opt.headers || {}) }));
-      if (r.status === 401 && attempt === 0) { token = null; continue; }
+      if (r.status === 401 && attempt === 0) { token = null; LS("sejf_tok", null); continue; }
       if (!r.ok) throw new Error("Dysk Google: HTTP " + r.status + (r.status === 403 ? " (brak uprawnień)" : r.status === 404 ? " (nie znaleziono)" : ""));
       return r;
     }
@@ -181,29 +182,29 @@ async function deriveAesKey(master, kdf, usages) {
   const b64d = (s) => { const b = atob(String(s)); const a = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) a[i] = b.charCodeAt(i); return a; };
   const utf8 = (u8) => new TextDecoder().decode(u8);
 
-  async function userVaults() {
+  let vaultList = null;
+  async function userVaults(force) {
+    if (vaultList && !force) return vaultList;
     const q = encodeURIComponent("name = 'vault.json' and trashed = false");
     const r = await (await api(API + "files?q=" + q + "&fields=files(id,parents)&pageSize=100&supportsAllDrives=true&includeItemsFromAllDrives=true")).json();
-    const names = {}, out = [];
-    for (const f of r.files || []) {
-      const pid = (f.parents || [])[0]; if (!pid) continue;
-      if (!(pid in names)) {
-        try { names[pid] = (await (await api(API + "files/" + pid + "?fields=name&supportsAllDrives=true")).json()).name || ""; } catch (e) { names[pid] = ""; }
-      }
-      if (names[pid].indexOf(PREFIX) === 0) out.push({ key: f.id, label: names[pid].slice(PREFIX.length).trim() });
-    }
-    return out;
+    const pids = [...new Set((r.files || []).map((f) => (f.parents || [])[0]).filter(Boolean))];
+    const names = {};
+    await Promise.all(pids.map(async (pid) => {
+      try { names[pid] = (await (await api(API + "files/" + pid + "?fields=name&supportsAllDrives=true")).json()).name || ""; } catch (e) { names[pid] = ""; }
+    }));
+    vaultList = (r.files || []).filter((f) => f.parents && (names[f.parents[0]] || "").indexOf(PREFIX) === 0)
+      .map((f) => ({ key: f.id, label: names[f.parents[0]].slice(PREFIX.length).trim() }));
+    return vaultList;
   }
   async function readVault(id) { return (await api(API + "files/" + id + "?alt=media&supportsAllDrives=true")).json(); }
 
   async function getVaults() {
-    const list = await userVaults(), res = [];
-    for (const v of list) {
+    const list = await userVaults(true);
+    return Promise.all(list.map(async (v) => {
       const d = await readVault(v.key);
-      res.push({ key: v.key, label: v.label, vault: { kdf: d.kdf, wrappedPrivateKey: d.wrappedPrivateKey, publicKey: d.publicKey || "",
-        fieldLabels: d.fieldLabels || [], entries: d.entries || [] } });
-    }
-    return res;
+      return { key: v.key, label: v.label, vault: { kdf: d.kdf, wrappedPrivateKey: d.wrappedPrivateKey, publicKey: d.publicKey || "",
+        fieldLabels: d.fieldLabels || [], entries: d.entries || [] } };
+    }));
   }
   const normUrl = (u) => { u = String(u || "").trim(); return /^https?:\/\/[^\s]+$/i.test(u) ? u : ""; };
   async function addEntry(key, blob) {
@@ -267,8 +268,13 @@ async function deriveAesKey(master, kdf, usages) {
     const wait = setInterval(() => {
       if (window.google && google.accounts && google.accounts.oauth2) {
         clearInterval(wait);
-        if (LS("sejf_email")) { show("Logowanie…"); requestToken(false).then(after, () => show("Zaloguj się, aby otworzyć sejf.", "Zaloguj przez Google")); }
+        if (token && Date.now() < tokenExp) { after(); return; }
+        if (LS("sejf_email")) { show("Logowanie…"); requestToken(false).then(after, () => show("Zaloguj się, aby otworzyć sejf. (Dotknij ekranu, aby zalogować jako " + LS("sejf_email") + ")", "Zaloguj przez Google")); }
         else show("Zaloguj się, aby otworzyć sejf.", "Zaloguj przez Google");
+        if (!token || Date.now() >= tokenExp) {   // przegladarka blokuje okno bez gestu - pierwsze dotkniecie/klikniecie gdziekolwiek loguje od razu
+          const once = (ev) => { if (ev.target && /^(A|BUTTON)$/.test(ev.target.tagName)) return; document.removeEventListener("pointerdown", once, true); if (!token) login(); };
+          document.addEventListener("pointerdown", once, true);
+        }
       }
     }, 100);
     setTimeout(() => { if (!(window.google && google.accounts)) show("Nie załadowano biblioteki logowania Google (accounts.google.com). Sprawdź połączenie lub blokadę treści."); }, 8000);
